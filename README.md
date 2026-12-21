@@ -1,7 +1,8 @@
 # Dependency Upgrade Agent (local mode)
 
 This folder contains the automated production **dependency upgrade agent** for
-`HON-HCE/cyber-java-parent`.
+java projects that uses a parent pom xml to use same dependencies over different 
+java projects.
 
 It runs **entirely on your workstation** — nothing executes on a GitHub Actions
 runner. It discovers outdated production dependencies in the parent `pom.xml`,
