@@ -1,0 +1,57 @@
+name: cyber-java-parent
+on:
+  push: null
+  workflow_dispatch: null
+env:
+  VARIABLESJSON: ${{ toJson(vars) }}
+  SECRETSJSON: ${{ toJson(secrets) }}
+jobs:
+  Build-Master-Build:
+    runs-on: 
+      group: hce-connected-cyber
+      labels:
+        - hce-cc-hic024401
+    steps:
+    - env:
+        REPO_NAME: '**org/name**'
+      uses: actions/checkout@v4.1.0
+      with:
+        fetch-depth: 0
+        clean: true
+    - name: Checkout scm-build-files Repository
+      uses: actions/checkout@v4.1.0
+      with:
+        repository: HON-HCE/scm-build-files
+        path: scm-build-files
+        ref: master
+        token: ${{ secrets.REPO_TOKEN }}
+        clean: true
+    - name: Build Maven
+      shell: pwsh
+      run: D:\tony\java-builds\java-parent-maven-build.ps1 "${{ github.workspace }}"
+
+    - name: Tag the repository
+      uses: actions/github-script@v6
+      with:
+        script: |
+           const tagName = `v${{ vars.Build_Version }}`
+           const sha = context.sha
+           // Fetch existing tags
+           const { data: tags } = await github.rest.repos.listTags({
+           owner: context.repo.owner,
+           repo: context.repo.repo,
+           });
+           // Check if the tag already exists
+           const tagExists = tags.some(tag => tag.name === tagName);
+           if (tagExists) {
+           console.log(`Tag ${tagName} already exists. Skipping tag creation.`);
+           } else {
+           await github.rest.git.createRef({
+           owner: context.repo.owner,
+           repo: context.repo.repo,
+           ref: `refs/tags/${tagName}`,
+           sha: sha
+           });
+           console.log(`Tag ${tagName} created successfully.`);
+           }  
+

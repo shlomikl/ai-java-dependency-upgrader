@@ -1,0 +1,13 @@
+version: 2
+updates:
+  ## maven ###############################################################
+  - package-ecosystem: "maven"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 10
+    target-branch: "master"
+    labels:
+      - "dependabot"
+    reviewers:
+      - "Shlomi-Kadar-Levi_HON"

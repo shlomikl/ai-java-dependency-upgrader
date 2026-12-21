@@ -1,0 +1,227 @@
+name: Dependency Upgrade Agent
+
+on:
+  # schedule:
+  #   - cron: '0 5 * * 1'
+  workflow_dispatch:
+    inputs:
+      llm_model:
+        description: "GitHub Models catalog ID used for auto-fix patch generation (e.g. claude-opus-4-8, claude-sonnet-4-6)."
+        required: false
+        default: claude-opus-4-8
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  upgrade-production-deps:
+    name: Upgrade Production Dependencies in cyber-java-parent
+    timeout-minutes: 120
+    runs-on:
+      group: hce-connected-cyber
+      labels:
+        - hce-cc-hic024401
+    steps:
+      - name: Checkout cyber-java-parent @ master
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          token: ${{ secrets.REPO_TOKEN }}
+          fetch-depth: 0
+      
+      - name: Ensure GitHub CLI (gh) is installed (optional; REST is primary)
+        shell: pwsh
+        continue-on-error: true          # never block the pipeline on a convenience tool
+        run: |
+          $ErrorActionPreference = 'Continue'
+          if (Get-Command gh -ErrorAction SilentlyContinue) { gh --version; exit 0 }
+
+          # 1) Chocolatey (usually available on Windows runners; works under SYSTEM)
+          if (Get-Command choco -ErrorAction SilentlyContinue) {
+            choco install gh -y --no-progress
+          }
+
+          if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
+            # 2) Fallback: download the official MSI and install silently (no winget needed)
+            try {
+              $api  = 'https://api.github.com/repos/cli/cli/releases/latest'
+              $rel  = Invoke-RestMethod -Uri $api -Headers @{ 'User-Agent'='ci' }
+              $asset = $rel.assets | Where-Object { $_.name -like '*windows_amd64.msi' } | Select-Object -First 1
+              if ($asset) {
+                $msi = Join-Path $env:RUNNER_TEMP 'gh.msi'
+                Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $msi -Headers @{ 'User-Agent'='ci' }
+                Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart" -Wait
+                # ensure current session can find gh
+                $env:Path += ';C:\Program Files\GitHub CLI'
+              }
+            } catch { Write-Host "gh MSI fallback failed: $($_.Exception.Message)" }
+          }
+
+          if (Get-Command gh -ErrorAction SilentlyContinue) { gh --version }
+          else { Write-Host '[warn] gh not installed; agent will open PRs via the GitHub REST API.' }
+          exit 0
+      # ---------------------------------------------------------------------
+      # Install Node.js (npm) and the agentic Copilot CLI on the self-hosted
+      # runner. This runner (hce-cc-hic024401) does not ship with Node/npm or
+      # the `copilot` binary, both of which are required for the child-repo
+      # auto-fix flow.
+      #
+      # SECURITY_NOTE:
+      #  - The Node LTS archive is downloaded over HTTPS (default certificate
+      #    verification) and its SHA-256 is verified against the official
+      #    SHASUMS256.txt before it is added to PATH.
+      #  - No secrets are written to disk here; the Copilot token is only
+      #    injected as an environment variable in the run step below.
+      #  - Every install action is idempotent: if `node`/`npm`/`copilot` are
+      #    already available they are reused and the (re)install is skipped.
+      #  - Failures are non-fatal (warn + continue). The Python agent performs
+      #    its own Copilot preflight and degrades gracefully (auto-fix disabled)
+      #    if the CLI is unavailable or unauthenticated, so the batch PR is
+      #    still produced.
+      # ---------------------------------------------------------------------
+      - name: Install Node.js and Copilot CLI (agentic)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+
+          function Test-CommandAvailable {
+            param([string]$Name)
+            try {
+              $null = Get-Command $Name -ErrorAction Stop
+              return $true
+            } catch {
+              return $false
+            }
+          }
+
+          # --- 1) Node.js / npm ------------------------------------------------
+          if ((Test-CommandAvailable "node") -and (Test-CommandAvailable "npm")) {
+            Write-Host "Node.js already available: $(node --version)"
+            Write-Host "npm already available    : $(npm --version)"
+          } else {
+            Write-Host "Node.js/npm not found in PATH, installing Node LTS (portable zip)..."
+            try {
+              $node_version = "20.18.1"   # Node LTS
+              $node_dirname = "node-v${node_version}-win-x64"
+              $node_zip     = "${node_dirname}.zip"
+              $download_url = "https://nodejs.org/dist/v${node_version}/${node_zip}"
+              $checksum_url = "https://nodejs.org/dist/v${node_version}/SHASUMS256.txt"
+              $dest_dir     = "C:\tools\nodejs"
+              $archive      = Join-Path $env:RUNNER_TEMP $node_zip
+
+              Write-Host "Downloading Node ${node_version} from ${download_url} ..."
+              Invoke-WebRequest -Uri $download_url -OutFile $archive -UseBasicParsing
+
+              # SECURITY_NOTE: verify integrity before extracting. The official
+              # SHASUMS256.txt lists "<sha256>  <filename>" per line.
+              Write-Host "Verifying Node archive checksum..."
+              $shasums = (Invoke-WebRequest -Uri $checksum_url -UseBasicParsing).Content
+              $expected_line = $shasums -split "`n" | Where-Object { $_ -match [regex]::Escape($node_zip) } | Select-Object -First 1
+              if (-not $expected_line) {
+                throw "Could not find $node_zip in SHASUMS256.txt"
+              }
+              $expected_hash = ($expected_line -split '\s+')[0].Trim().ToLower()
+              $actual_hash   = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLower()
+              if ($actual_hash -ne $expected_hash) {
+                throw "Node archive checksum mismatch! Expected: $expected_hash  Got: $actual_hash"
+              }
+
+              Write-Host "Extracting Node to ${dest_dir} ..."
+              New-Item -ItemType Directory -Force -Path $dest_dir | Out-Null
+              Expand-Archive -Path $archive -DestinationPath $dest_dir -Force
+              $node_bin = Join-Path $dest_dir $node_dirname
+              # Add to PATH for this job (subsequent steps) and current process.
+              echo $node_bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              $env:PATH = "$node_bin$([System.IO.Path]::PathSeparator)$env:PATH"
+              Write-Host "Node installed: $(& "$node_bin\node.exe" --version)"
+              Write-Host "npm installed : $(& "$node_bin\npm.cmd" --version)"
+            } catch {
+              Write-Warning "Node.js installation failed (non-fatal): $($_.Exception.Message)"
+              Write-Warning "Copilot CLI cannot be installed without npm; the agent will run with auto-fix disabled."
+            }
+          }
+
+          # --- 2) Agentic Copilot CLI -----------------------------------------
+          if (Test-CommandAvailable "copilot") {
+            Write-Host "Copilot CLI already available: $(copilot --version 2>&1 | Select-Object -First 1)"
+          } elseif (Test-CommandAvailable "npm") {
+            $pkg = $env:COPILOT_CLI_NPM_PACKAGE
+            if ([string]::IsNullOrWhiteSpace($pkg)) { $pkg = "@github/copilot" }
+            Write-Host "Installing Copilot CLI via npm (package: $pkg) ..."
+            try {
+              # SECURITY_NOTE: argument list only; no shell interpolation of secrets.
+              & npm install -g $pkg
+              if ($LASTEXITCODE -ne 0) {
+                Write-Warning "npm install -g $pkg exited with code $LASTEXITCODE (non-fatal)."
+              } else {
+                if (Test-CommandAvailable "copilot") {
+                  Write-Host "Copilot CLI installed: $(copilot --version 2>&1 | Select-Object -First 1)"
+                } else {
+                  # Ensure the npm global bin dir is on PATH for later steps.
+                  $npmPrefix = (& npm prefix -g) 2>$null
+                  if ($npmPrefix) {
+                    echo $npmPrefix | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+                    $env:PATH = "$npmPrefix$([System.IO.Path]::PathSeparator)$env:PATH"
+                    Write-Host "Added npm global prefix to PATH: $npmPrefix"
+                  }
+                  if (Test-CommandAvailable "copilot") {
+                    Write-Host "Copilot CLI installed: $(copilot --version 2>&1 | Select-Object -First 1)"
+                  } else {
+                    Write-Warning "Copilot CLI still not found on PATH after install (non-fatal)."
+                  }
+                }
+              }
+            } catch {
+              Write-Warning "Copilot CLI installation failed (non-fatal): $($_.Exception.Message)"
+            }
+          } else {
+            Write-Warning "npm unavailable; skipping Copilot CLI installation (non-fatal)."
+          }
+
+      - name: Resolve Python
+        shell: pwsh
+        run: |
+          $python_bin = "python"
+          & $python_bin --version
+          echo "PYTHON_BIN=$python_bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Run Dependency Upgrade Agent
+        shell: pwsh
+        env:
+          # SECURITY_NOTE: REPO_TOKEN stays in env only for git/PR operations.
+          GITHUB_TOKEN: ${{ secrets.REPO_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          ARTIFACTORY_USER: ${{ vars.COVERITYUSERNAME }}
+          ARTIFACTORY_PASSWORD: ${{ secrets.COVERITY_PASSWORD }}
+          BASE_BRANCH: master
+          CVSS_THRESHOLD: "7.0"
+          MAX_COMPILE_RETRIES: "3"
+          DEPENDENCY_AGENT_AUTO_FIX: ${{ vars.DEPENDENCY_AGENT_AUTO_FIX }}
+          PROJECT_DIR: "."
+          JAVA_HOME_OVERRIDE: C:\Java\Temurin_JDK_21.0.8_9
+          # --- Copilot inference identity (decoupled from git/PR identity) ---
+          # The agentic Copilot CLI reads COPILOT_GITHUB_TOKEN / GH_TOKEN / GITHUB_TOKEN.
+          # Supplied as COPILOT_GITHUB_TOKEN so it WINS precedence over GITHUB_TOKEN
+          # (=REPO_TOKEN, used for git/PR). Org Copilot policy does not authorize the
+          # service account, so we use a maintainer-authorized identity for inference.
+          COPILOT_CLI_BIN: copilot
+          COPILOT_CLI_USER: ${{ vars.DEPENDENCY_AGENT_USER }}
+          COPILOT_GITHUB_TOKEN: ${{ secrets.DEPENDENCY_AGENT_TOKEN }}
+          # To use a secret instead (recommended), comment the line above and use:
+          # COPILOT_GITHUB_TOKEN: ${{ secrets.DEPENDENCY_AGENT_TOKEN }}
+          COPILOT_MODEL: ${{ github.event.inputs.llm_model || 'claude-opus-4-8' }}
+          LLM_API_BASE: https://models.github.ai/inference
+          LLM_MODEL: ${{ github.event.inputs.llm_model || 'claude-opus-4-8' }}
+        run: |
+          Set-Location agent
+          & $env:PYTHON_BIN parent_pom_upgrade_agent.py
+
+      - name: Upload Advisory Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dependency-advisory-report
+          path: target/dependency-check-report.html
+          if-no-files-found: warn
+          retention-days: 30

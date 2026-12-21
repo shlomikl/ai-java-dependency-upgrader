@@ -1,0 +1,14 @@
+* text=auto
+
+# Consistent LF line endings for code, configs, workflows, and docs
+*.py text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.xml text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.sh text eol=lf
+
+# Windows scripts
+*.ps1 text eol=crlf
+*.bat text eol=crlf

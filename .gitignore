@@ -1,0 +1,28 @@
+# Secrets & local environment config
+.env
+.env.*
+
+# Runtime logs & generated HTML reports
+agent/logs/
+reports/
+*.log
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# Maven / Java build artifacts
+target/
+dependency-check-report.*
+
+# IDE & OS files
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini
